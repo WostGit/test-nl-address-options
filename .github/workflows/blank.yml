@@ -1,0 +1,622 @@
+name: Test NL Address Options (single-file, verbose)
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '17 6 * * 1'
+
+permissions:
+  contents: read
+
+jobs:
+  test-nl-address-options:
+    name: Probe Dutch address APIs and datasets
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    env:
+      PYTHONUNBUFFERED: "1"
+      BAG_API_KEY: ${{ secrets.BAG_API_KEY }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run all endpoint and dataset checks
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          mkdir -p .github/tmp
+
+          cat > .github/tmp/check_nl_address_options.py <<'PY'
+          import json
+          import os
+          import ssl
+          import sys
+          import time
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+          from typing import Any, Dict, List, Optional
+
+          TIMEOUT = 25
+
+          USER_AGENT = "nl-address-options-checker/1.0 (GitHub Actions)"
+          BAG_API_KEY = os.getenv("BAG_API_KEY", "").strip()
+
+          RESULTS: List[Dict[str, Any]] = []
+
+
+          def now_iso() -> str:
+              return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+          def make_opener() -> urllib.request.OpenerDirector:
+              ctx = ssl.create_default_context()
+              return urllib.request.build_opener(
+                  urllib.request.HTTPSHandler(context=ctx)
+              )
+
+
+          OPENER = make_opener()
+
+
+          def safe_decode(data: bytes) -> str:
+              for enc in ("utf-8", "utf-8-sig", "latin-1"):
+                  try:
+                      return data.decode(enc)
+                  except Exception:
+                      pass
+              return data.decode("utf-8", errors="replace")
+
+
+          def request_url(
+              *,
+              url: str,
+              method: str = "GET",
+              headers: Optional[Dict[str, str]] = None,
+          ) -> Dict[str, Any]:
+              req_headers = {
+                  "User-Agent": USER_AGENT,
+                  "Accept": "*/*",
+              }
+              if headers:
+                  req_headers.update(headers)
+
+              req = urllib.request.Request(url=url, method=method, headers=req_headers)
+
+              started = time.time()
+              try:
+                  with OPENER.open(req, timeout=TIMEOUT) as resp:
+                      body = resp.read()
+                      duration_ms = int((time.time() - started) * 1000)
+                      return {
+                          "ok": True,
+                          "status": getattr(resp, "status", 200),
+                          "final_url": resp.geturl(),
+                          "headers": dict(resp.headers.items()),
+                          "body_bytes": len(body),
+                          "body_text": safe_decode(body),
+                          "duration_ms": duration_ms,
+                          "error": None,
+                      }
+              except urllib.error.HTTPError as e:
+                  try:
+                      body = e.read()
+                      body_text = safe_decode(body)
+                      body_bytes = len(body)
+                  except Exception:
+                      body_text = ""
+                      body_bytes = 0
+                  duration_ms = int((time.time() - started) * 1000)
+                  return {
+                      "ok": False,
+                      "status": e.code,
+                      "final_url": url,
+                      "headers": dict(getattr(e, "headers", {}).items()) if getattr(e, "headers", None) else {},
+                      "body_bytes": body_bytes,
+                      "body_text": body_text,
+                      "duration_ms": duration_ms,
+                      "error": f"HTTPError {e.code}",
+                  }
+              except Exception as e:
+                  duration_ms = int((time.time() - started) * 1000)
+                  return {
+                      "ok": False,
+                      "status": None,
+                      "final_url": url,
+                      "headers": {},
+                      "body_bytes": 0,
+                      "body_text": "",
+                      "duration_ms": duration_ms,
+                      "error": f"{type(e).__name__}: {e}",
+                  }
+
+
+          def looks_like_json(text: str) -> bool:
+              t = text.lstrip()
+              return t.startswith("{") or t.startswith("[")
+
+
+          def try_parse_json(text: str) -> Optional[Any]:
+              try:
+                  return json.loads(text)
+              except Exception:
+                  return None
+
+
+          def body_contains_any(text: str, needles: List[str]) -> bool:
+              hay = text.lower()
+              return any(n.lower() in hay for n in needles)
+
+
+          def add_result(
+              *,
+              key: str,
+              category: str,
+              url: str,
+              verdict: str,
+              status: Optional[int],
+              duration_ms: Optional[int],
+              notes: str,
+              details: Optional[Dict[str, Any]] = None,
+          ) -> None:
+              RESULTS.append(
+                  {
+                      "key": key,
+                      "category": category,
+                      "url": url,
+                      "verdict": verdict,
+                      "status": status,
+                      "duration_ms": duration_ms,
+                      "notes": notes,
+                      "details": details or {},
+                  }
+              )
+
+
+          def check_simple_text(
+              *,
+              key: str,
+              category: str,
+              url: str,
+              expect_any: Optional[List[str]] = None,
+              headers: Optional[Dict[str, str]] = None,
+              allow_statuses: Optional[List[int]] = None,
+          ) -> None:
+              res = request_url(url=url, headers=headers)
+              allow_statuses = allow_statuses or [200]
+
+              if res["status"] in allow_statuses:
+                  if expect_any:
+                      matched = body_contains_any(res["body_text"], expect_any)
+                      if matched:
+                          add_result(
+                              key=key,
+                              category=category,
+                              url=url,
+                              verdict="pass",
+                              status=res["status"],
+                              duration_ms=res["duration_ms"],
+                              notes=f"HTTP {res['status']} and expected marker text found.",
+                              details={"matched_any": expect_any, "body_bytes": res["body_bytes"]},
+                          )
+                      else:
+                          add_result(
+                              key=key,
+                              category=category,
+                              url=url,
+                              verdict="warn",
+                              status=res["status"],
+                              duration_ms=res["duration_ms"],
+                              notes="Endpoint responded, but expected marker text was not found.",
+                              details={"expected_any": expect_any, "body_bytes": res["body_bytes"]},
+                          )
+                  else:
+                      add_result(
+                          key=key,
+                          category=category,
+                          url=url,
+                          verdict="pass",
+                          status=res["status"],
+                          duration_ms=res["duration_ms"],
+                          notes=f"HTTP {res['status']} response received.",
+                          details={"body_bytes": res["body_bytes"]},
+                      )
+              else:
+                  add_result(
+                      key=key,
+                      category=category,
+                      url=url,
+                      verdict="fail",
+                      status=res["status"],
+                      duration_ms=res["duration_ms"],
+                      notes=f"Unexpected response status or request error: {res['error']}",
+                      details={"body_preview": res["body_text"][:400]},
+                  )
+
+
+          def check_json_endpoint(
+              *,
+              key: str,
+              category: str,
+              url: str,
+              headers: Optional[Dict[str, str]] = None,
+              expect_keys_any: Optional[List[str]] = None,
+              allow_statuses: Optional[List[int]] = None,
+          ) -> None:
+              res = request_url(url=url, headers=headers)
+              allow_statuses = allow_statuses or [200]
+
+              if res["status"] not in allow_statuses:
+                  add_result(
+                      key=key,
+                      category=category,
+                      url=url,
+                      verdict="fail",
+                      status=res["status"],
+                      duration_ms=res["duration_ms"],
+                      notes=f"Unexpected response status or request error: {res['error']}",
+                      details={"body_preview": res["body_text"][:400]},
+                  )
+                  return
+
+              parsed = try_parse_json(res["body_text"])
+              if parsed is None:
+                  add_result(
+                      key=key,
+                      category=category,
+                      url=url,
+                      verdict="fail",
+                      status=res["status"],
+                      duration_ms=res["duration_ms"],
+                      notes="Response was successful but did not parse as JSON.",
+                      details={"body_preview": res["body_text"][:400]},
+                  )
+                  return
+
+              if expect_keys_any:
+                  found = False
+                  if isinstance(parsed, dict):
+                      found = any(k in parsed for k in expect_keys_any)
+                  elif isinstance(parsed, list):
+                      found = len(parsed) > 0
+
+                  if not found:
+                      add_result(
+                          key=key,
+                          category=category,
+                          url=url,
+                          verdict="warn",
+                          status=res["status"],
+                          duration_ms=res["duration_ms"],
+                          notes="JSON parsed, but expected keys were not found.",
+                          details={"expected_keys_any": expect_keys_any},
+                      )
+                      return
+
+              add_result(
+                  key=key,
+                  category=category,
+                  url=url,
+                  verdict="pass",
+                  status=res["status"],
+                  duration_ms=res["duration_ms"],
+                  notes="JSON endpoint responded and parsed successfully.",
+                  details={"top_level_type": type(parsed).__name__},
+              )
+
+
+          def check_pdok_locatieserver() -> None:
+              url_free = (
+                  "https://api.pdok.nl/bzk/locatieserver/search/v3_1/free"
+                  "?q=1012LG%201"
+              )
+              check_json_endpoint(
+                  key="pdok_locatieserver_free",
+                  category="official-open-api",
+                  url=url_free,
+                  expect_keys_any=["response", "docs"],
+              )
+
+              url_suggest = (
+                  "https://api.pdok.nl/bzk/locatieserver/search/v3_1/suggest"
+                  "?q=1012LG%201"
+              )
+              check_json_endpoint(
+                  key="pdok_locatieserver_suggest",
+                  category="official-open-api",
+                  url=url_suggest,
+                  expect_keys_any=["response", "suggest"],
+              )
+
+
+          def check_pdok_bag_ogc() -> None:
+              landing = "https://api.pdok.nl/kadaster/bag/ogc/v2/"
+              check_json_endpoint(
+                  key="pdok_bag_ogc_landing",
+                  category="official-open-api",
+                  url=landing,
+                  headers={"Accept": "application/json"},
+                  expect_keys_any=["links", "collections", "title"],
+              )
+
+              collections = "https://api.pdok.nl/kadaster/bag/ogc/v2/collections"
+              check_json_endpoint(
+                  key="pdok_bag_ogc_collections",
+                  category="official-open-api",
+                  url=collections,
+                  headers={"Accept": "application/json"},
+                  expect_keys_any=["collections", "links"],
+              )
+
+
+          def check_pdok_location_api_demo() -> None:
+              root = "https://api.pdok.nl/"
+              check_simple_text(
+                  key="pdok_api_portal",
+                  category="official-open-api",
+                  url=root,
+                  expect_any=["PDOK", "API", "Locatieserver", "Location"],
+                  allow_statuses=[200],
+              )
+
+
+          def check_bag_individuele_bevragingen() -> None:
+              openapi_url = (
+                  "https://api.bag.kadaster.nl/lvbag/individuelebevragingen/v2/openapi.yaml"
+              )
+              check_simple_text(
+                  key="kadaster_bag_openapi",
+                  category="official-auth-api",
+                  url=openapi_url,
+                  expect_any=["openapi:", "/adresseerbareobjecten", "postcode"],
+                  allow_statuses=[200],
+              )
+
+              lookup_url = (
+                  "https://api.bag.kadaster.nl/lvbag/individuelebevragingen/v2/"
+                  "adresseerbareobjecten?postcode=1012LG&huisnummer=1"
+              )
+
+              if not BAG_API_KEY:
+                  add_result(
+                      key="kadaster_bag_lookup",
+                      category="official-auth-api",
+                      url=lookup_url,
+                      verdict="skip",
+                      status=None,
+                      duration_ms=None,
+                      notes="Skipped because BAG_API_KEY secret is not configured.",
+                      details={},
+                  )
+                  return
+
+              res = request_url(
+                  url=lookup_url,
+                  headers={
+                      "Accept": "application/json",
+                      "X-Api-Key": BAG_API_KEY,
+                  },
+              )
+
+              if res["status"] == 200:
+                  parsed = try_parse_json(res["body_text"])
+                  if parsed is None:
+                      add_result(
+                          key="kadaster_bag_lookup",
+                          category="official-auth-api",
+                          url=lookup_url,
+                          verdict="fail",
+                          status=res["status"],
+                          duration_ms=res["duration_ms"],
+                          notes="Authenticated BAG lookup returned 200 but body was not valid JSON.",
+                          details={"body_preview": res["body_text"][:400]},
+                      )
+                  else:
+                      add_result(
+                          key="kadaster_bag_lookup",
+                          category="official-auth-api",
+                          url=lookup_url,
+                          verdict="pass",
+                          status=res["status"],
+                          duration_ms=res["duration_ms"],
+                          notes="Authenticated BAG postcode/huisnummer lookup succeeded.",
+                          details={"top_level_type": type(parsed).__name__},
+                      )
+              else:
+                  add_result(
+                      key="kadaster_bag_lookup",
+                      category="official-auth-api",
+                      url=lookup_url,
+                      verdict="fail",
+                      status=res["status"],
+                      duration_ms=res["duration_ms"],
+                      notes=f"Authenticated BAG lookup failed: {res['error']}",
+                      details={"body_preview": res["body_text"][:400]},
+                  )
+
+
+          def check_openaddresses() -> None:
+              source_json = (
+                  "https://raw.githubusercontent.com/openaddresses/openaddresses/master/"
+                  "sources/nl/countrywide.json"
+              )
+              check_json_endpoint(
+                  key="openaddresses_nl_source_json",
+                  category="third-party-open-data",
+                  url=source_json,
+                  expect_keys_any=["coverage", "layers", "schema", "data"],
+              )
+
+              cached_zip = (
+                  "https://results.openaddresses.io/latest/run/nl/countrywide/"
+                  "addresses.csv.zip"
+              )
+              res = request_url(url=cached_zip, method="HEAD")
+
+              if res["status"] in (200, 302, 301):
+                  add_result(
+                      key="openaddresses_nl_cached_zip",
+                      category="third-party-open-data",
+                      url=cached_zip,
+                      verdict="pass",
+                      status=res["status"],
+                      duration_ms=res["duration_ms"],
+                      notes="Cached OpenAddresses artifact responded to HEAD request.",
+                      details={},
+                  )
+              else:
+                  add_result(
+                      key="openaddresses_nl_cached_zip",
+                      category="third-party-open-data",
+                      url=cached_zip,
+                      verdict="warn",
+                      status=res["status"],
+                      duration_ms=res["duration_ms"],
+                      notes=f"Cached OpenAddresses artifact did not cleanly respond to HEAD: {res['error']}",
+                      details={"body_preview": res["body_text"][:200]},
+                  )
+
+
+          def check_github_raw_or_repo(
+              *,
+              key: str,
+              url: str,
+              expect_any: Optional[List[str]] = None,
+          ) -> None:
+              check_simple_text(
+                  key=key,
+                  category="github-dataset",
+                  url=url,
+                  expect_any=expect_any,
+                  allow_statuses=[200],
+              )
+
+
+          def check_github_datasets() -> None:
+              check_github_raw_or_repo(
+                  key="github_mevdschee_postcodes_nl_geo",
+                  url="https://github.com/mevdschee/postcodes-nl-geo",
+                  expect_any=["postcodes-nl-geo", "csv", "postcode"],
+              )
+
+              check_github_raw_or_repo(
+                  key="github_ljpc_nederlandse_adressen_en_postcodes",
+                  url="https://github.com/LJPc-solutions/Nederlandse-adressen-en-postcodes",
+                  expect_any=["Nederlandse-adressen-en-postcodes", "csv", "postcode"],
+              )
+
+              check_github_raw_or_repo(
+                  key="github_jorritb_dutch_postal_codes",
+                  url="https://github.com/jorritb/dutch-postal-codes",
+                  expect_any=["dutch-postal-codes", "postal", "postcode"],
+              )
+
+
+          def render_markdown_summary(results: List[Dict[str, Any]]) -> str:
+              lines: List[str] = []
+              lines.append("# NL address option probe results")
+              lines.append("")
+              lines.append(f"- Generated at: `{now_iso()}`")
+              lines.append(f"- Total checks: `{len(results)}`")
+              lines.append("")
+
+              passes = sum(1 for r in results if r["verdict"] == "pass")
+              warns = sum(1 for r in results if r["verdict"] == "warn")
+              fails = sum(1 for r in results if r["verdict"] == "fail")
+              skips = sum(1 for r in results if r["verdict"] == "skip")
+
+              lines.append("## Summary counts")
+              lines.append("")
+              lines.append(f"- Pass: **{passes}**")
+              lines.append(f"- Warn: **{warns}**")
+              lines.append(f"- Fail: **{fails}**")
+              lines.append(f"- Skip: **{skips}**")
+              lines.append("")
+              lines.append("## Detailed results")
+              lines.append("")
+              lines.append("| Key | Category | Verdict | Status | Duration ms | Notes |")
+              lines.append("|---|---|---|---:|---:|---|")
+
+              for r in results:
+                  status = "" if r["status"] is None else str(r["status"])
+                  duration = "" if r["duration_ms"] is None else str(r["duration_ms"])
+                  notes = r["notes"].replace("|", "\\|")
+                  lines.append(
+                      f"| `{r['key']}` | {r['category']} | **{r['verdict']}** | {status} | {duration} | {notes} |"
+                  )
+
+              return "\n".join(lines) + "\n"
+
+
+          def main() -> int:
+              check_pdok_locatieserver()
+              check_pdok_bag_ogc()
+              check_pdok_location_api_demo()
+              check_bag_individuele_bevragingen()
+              check_openaddresses()
+              check_github_datasets()
+
+              report = {
+                  "generated_at": now_iso(),
+                  "bag_api_key_present": bool(BAG_API_KEY),
+                  "results": RESULTS,
+              }
+
+              with open("nl-address-options-report.json", "w", encoding="utf-8") as f:
+                  json.dump(report, f, indent=2, ensure_ascii=False)
+
+              summary_md = render_markdown_summary(RESULTS)
+              with open("nl-address-options-summary.md", "w", encoding="utf-8") as f:
+                  f.write(summary_md)
+
+              print(json.dumps(report, indent=2, ensure_ascii=False))
+
+              fail_count = sum(1 for r in RESULTS if r["verdict"] == "fail")
+              if fail_count > 0:
+                  print(f"Detected {fail_count} failing checks.", file=sys.stderr)
+                  return 1
+
+              return 0
+
+
+          if __name__ == "__main__":
+              raise SystemExit(main())
+          PY
+
+          python .github/tmp/check_nl_address_options.py
+
+      - name: Append markdown summary to GitHub job summary
+        if: always()
+        shell: bash
+        run: |
+          {
+            echo "## NL address option test"
+            echo
+            cat nl-address-options-summary.md
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload JSON report artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nl-address-options-report-json
+          path: nl-address-options-report.json
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Upload markdown summary artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nl-address-options-report-markdown
+          path: nl-address-options-summary.md
+          if-no-files-found: warn
+          retention-days: 14
