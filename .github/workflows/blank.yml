@@ -1,4 +1,4 @@
-name: Test NL Address Options (single-file, verbose)
+name: Test NL Address Options (single-file, verbose, improved)
 
 on:
   workflow_dispatch:
@@ -45,9 +45,8 @@ jobs:
           import urllib.request
           from typing import Any, Dict, List, Optional
 
-          TIMEOUT = 25
-
-          USER_AGENT = "nl-address-options-checker/1.0 (GitHub Actions)"
+          TIMEOUT = 30
+          USER_AGENT = "nl-address-options-checker/2.0 (GitHub Actions)"
           BAG_API_KEY = os.getenv("BAG_API_KEY", "").strip()
 
           RESULTS: List[Dict[str, Any]] = []
@@ -139,11 +138,6 @@ jobs:
                   }
 
 
-          def looks_like_json(text: str) -> bool:
-              t = text.lstrip()
-              return t.startswith("{") or t.startswith("[")
-
-
           def try_parse_json(text: str) -> Optional[Any]:
               try:
                   return json.loads(text)
@@ -189,8 +183,9 @@ jobs:
               expect_any: Optional[List[str]] = None,
               headers: Optional[Dict[str, str]] = None,
               allow_statuses: Optional[List[int]] = None,
+              method: str = "GET",
           ) -> None:
-              res = request_url(url=url, headers=headers)
+              res = request_url(url=url, headers=headers, method=method)
               allow_statuses = allow_statuses or [200]
 
               if res["status"] in allow_statuses:
@@ -250,6 +245,7 @@ jobs:
               headers: Optional[Dict[str, str]] = None,
               expect_keys_any: Optional[List[str]] = None,
               allow_statuses: Optional[List[int]] = None,
+              extra_validator=None,
           ) -> None:
               res = request_url(url=url, headers=headers)
               allow_statuses = allow_statuses or [200]
@@ -301,6 +297,20 @@ jobs:
                       )
                       return
 
+              if extra_validator is not None:
+                  ok, message, extra_details = extra_validator(parsed)
+                  add_result(
+                      key=key,
+                      category=category,
+                      url=url,
+                      verdict="pass" if ok else "warn",
+                      status=res["status"],
+                      duration_ms=res["duration_ms"],
+                      notes=message,
+                      details=extra_details,
+                  )
+                  return
+
               add_result(
                   key=key,
                   category=category,
@@ -313,6 +323,54 @@ jobs:
               )
 
 
+          def validate_locatieserver_free(parsed: Any):
+              if not isinstance(parsed, dict):
+                  return False, "Locatieserver free response was not a JSON object.", {}
+              response = parsed.get("response", {})
+              docs = response.get("docs", []) if isinstance(response, dict) else []
+              num_found = response.get("numFound") if isinstance(response, dict) else None
+              if isinstance(docs, list) and len(docs) > 0:
+                  first = docs[0] if isinstance(docs[0], dict) else {}
+                  return True, "Locatieserver free returned at least one result document.", {
+                      "numFound": num_found,
+                      "first_doc_keys": sorted(list(first.keys()))[:20],
+                  }
+              return False, "Locatieserver free parsed but returned no docs.", {
+                  "numFound": num_found,
+              }
+
+
+          def validate_locatieserver_suggest(parsed: Any):
+              if not isinstance(parsed, dict):
+                  return False, "Locatieserver suggest response was not a JSON object.", {}
+              response = parsed.get("response", {})
+              docs = response.get("docs", []) if isinstance(response, dict) else []
+              num_found = response.get("numFound") if isinstance(response, dict) else None
+              if isinstance(docs, list) and len(docs) > 0:
+                  return True, "Locatieserver suggest returned at least one suggestion doc.", {
+                      "numFound": num_found,
+                  }
+              return False, "Locatieserver suggest parsed but returned no docs.", {
+                  "numFound": num_found,
+              }
+
+
+          def validate_ogc_collections(parsed: Any):
+              if not isinstance(parsed, dict):
+                  return False, "OGC collections response was not a JSON object.", {}
+              collections = parsed.get("collections", [])
+              if isinstance(collections, list) and len(collections) > 0:
+                  names = []
+                  for item in collections[:10]:
+                      if isinstance(item, dict):
+                          names.append(item.get("id") or item.get("title") or "unknown")
+                  return True, "OGC collections endpoint returned non-empty collections.", {
+                      "collection_count": len(collections),
+                      "sample_collections": names,
+                  }
+              return False, "OGC collections parsed but was empty.", {}
+
+
           def check_pdok_locatieserver() -> None:
               url_free = (
                   "https://api.pdok.nl/bzk/locatieserver/search/v3_1/free"
@@ -322,7 +380,8 @@ jobs:
                   key="pdok_locatieserver_free",
                   category="official-open-api",
                   url=url_free,
-                  expect_keys_any=["response", "docs"],
+                  expect_keys_any=["response"],
+                  extra_validator=validate_locatieserver_free,
               )
 
               url_suggest = (
@@ -333,7 +392,8 @@ jobs:
                   key="pdok_locatieserver_suggest",
                   category="official-open-api",
                   url=url_suggest,
-                  expect_keys_any=["response", "suggest"],
+                  expect_keys_any=["response"],
+                  extra_validator=validate_locatieserver_suggest,
               )
 
 
@@ -354,10 +414,11 @@ jobs:
                   url=collections,
                   headers={"Accept": "application/json"},
                   expect_keys_any=["collections", "links"],
+                  extra_validator=validate_ogc_collections,
               )
 
 
-          def check_pdok_location_api_demo() -> None:
+          def check_pdok_api_portal() -> None:
               root = "https://api.pdok.nl/"
               check_simple_text(
                   key="pdok_api_portal",
@@ -459,37 +520,72 @@ jobs:
                   "https://results.openaddresses.io/latest/run/nl/countrywide/"
                   "addresses.csv.zip"
               )
-              res = request_url(url=cached_zip, method="HEAD")
 
-              if res["status"] in (200, 302, 301):
+              head_res = request_url(url=cached_zip, method="HEAD")
+              if head_res["status"] in (200, 301, 302):
                   add_result(
                       key="openaddresses_nl_cached_zip",
                       category="third-party-open-data",
                       url=cached_zip,
                       verdict="pass",
-                      status=res["status"],
-                      duration_ms=res["duration_ms"],
+                      status=head_res["status"],
+                      duration_ms=head_res["duration_ms"],
                       notes="Cached OpenAddresses artifact responded to HEAD request.",
                       details={},
                   )
-              else:
-                  add_result(
-                      key="openaddresses_nl_cached_zip",
-                      category="third-party-open-data",
+                  return
+
+              if head_res["status"] == 405:
+                  get_res = request_url(
                       url=cached_zip,
-                      verdict="warn",
-                      status=res["status"],
-                      duration_ms=res["duration_ms"],
-                      notes=f"Cached OpenAddresses artifact did not cleanly respond to HEAD: {res['error']}",
-                      details={"body_preview": res["body_text"][:200]},
+                      method="GET",
+                      headers={"Range": "bytes=0-0"},
                   )
+                  if get_res["status"] in (200, 206):
+                      add_result(
+                          key="openaddresses_nl_cached_zip",
+                          category="third-party-open-data",
+                          url=cached_zip,
+                          verdict="pass",
+                          status=get_res["status"],
+                          duration_ms=get_res["duration_ms"],
+                          notes="HEAD was not allowed, but GET/range request succeeded. Endpoint is likely healthy.",
+                          details={"head_status": 405},
+                      )
+                  else:
+                      add_result(
+                          key="openaddresses_nl_cached_zip",
+                          category="third-party-open-data",
+                          url=cached_zip,
+                          verdict="warn",
+                          status=get_res["status"],
+                          duration_ms=get_res["duration_ms"],
+                          notes="HEAD was not allowed and GET fallback did not cleanly succeed.",
+                          details={
+                              "head_status": 405,
+                              "get_error": get_res["error"],
+                              "body_preview": get_res["body_text"][:200],
+                          },
+                      )
+                  return
+
+              add_result(
+                  key="openaddresses_nl_cached_zip",
+                  category="third-party-open-data",
+                  url=cached_zip,
+                  verdict="warn",
+                  status=head_res["status"],
+                  duration_ms=head_res["duration_ms"],
+                  notes=f"Unexpected HEAD response for cached artifact: {head_res['error']}",
+                  details={"body_preview": head_res["body_text"][:200]},
+              )
 
 
-          def check_github_raw_or_repo(
+          def check_github_repo_page(
               *,
               key: str,
               url: str,
-              expect_any: Optional[List[str]] = None,
+              expect_any: List[str],
           ) -> None:
               check_simple_text(
                   key=key,
@@ -501,19 +597,19 @@ jobs:
 
 
           def check_github_datasets() -> None:
-              check_github_raw_or_repo(
+              check_github_repo_page(
                   key="github_mevdschee_postcodes_nl_geo",
                   url="https://github.com/mevdschee/postcodes-nl-geo",
                   expect_any=["postcodes-nl-geo", "csv", "postcode"],
               )
 
-              check_github_raw_or_repo(
+              check_github_repo_page(
                   key="github_ljpc_nederlandse_adressen_en_postcodes",
                   url="https://github.com/LJPc-solutions/Nederlandse-adressen-en-postcodes",
                   expect_any=["Nederlandse-adressen-en-postcodes", "csv", "postcode"],
               )
 
-              check_github_raw_or_repo(
+              check_github_repo_page(
                   key="github_jorritb_dutch_postal_codes",
                   url="https://github.com/jorritb/dutch-postal-codes",
                   expect_any=["dutch-postal-codes", "postal", "postcode"],
@@ -525,6 +621,7 @@ jobs:
               lines.append("# NL address option probe results")
               lines.append("")
               lines.append(f"- Generated at: `{now_iso()}`")
+              lines.append(f"- BAG API key present: `{bool(BAG_API_KEY)}`")
               lines.append(f"- Total checks: `{len(results)}`")
               lines.append("")
 
@@ -553,13 +650,22 @@ jobs:
                       f"| `{r['key']}` | {r['category']} | **{r['verdict']}** | {status} | {duration} | {notes} |"
                   )
 
+              lines.append("")
+              lines.append("## Best current options")
+              lines.append("")
+              lines.append("- **Best open API for exact-ish search:** PDOK Locatieserver")
+              lines.append("- **Best official geospatial/query API:** PDOK BAG OGC API")
+              lines.append("- **Best authenticated exact lookup:** Kadaster BAG individuele bevragingen")
+              lines.append("- **Best easy bulk/random-sampling candidates:** OpenAddresses and the GitHub mirror datasets")
+              lines.append("")
+
               return "\n".join(lines) + "\n"
 
 
           def main() -> int:
               check_pdok_locatieserver()
               check_pdok_bag_ogc()
-              check_pdok_location_api_demo()
+              check_pdok_api_portal()
               check_bag_individuele_bevragingen()
               check_openaddresses()
               check_github_datasets()
